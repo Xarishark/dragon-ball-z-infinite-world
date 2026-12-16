@@ -982,6 +982,38 @@ static DState s_cur;
 static int s_have_cur;
 
 volatile uint32_t g_gs_state_builds;
+/* A texture read past its TEX0 size: with REGION_CLAMP the GS clamps the coordinates to MINU..MAXU / MINV..MAXV and
+   reads GS memory there, by TBW's layout, past TW / TH if the region reaches beyond (Budokai 4's capsule card: its
+   name and description, 112 x 30 and 260 x 48 pictures, come as 64 x 16 and 256 x 32 textures with the region over
+   the whole picture; decoded at TEX0's size, the name was cut to "Zero F" and a stretched column, the second line of
+   the description its first row stretched down: vertical bars). TEX0 with TW / TH grown to the power of two the
+   region needs, no further than the picture uploaded there (the game leaves CLAMP as the last draw set it for small
+   sprites inside their own 8 x 8 picture, and junk in its upper bits: a region of 1024 x 1024); the coordinates are
+   then scaled to it (DState.tsu / tsv). */
+static uint64_t tex0_region_grown(uint64_t tex0, uint64_t clamp) {
+    uint32_t lw = (uint32_t)(tex0 >> 26) & 15, lh = (uint32_t)(tex0 >> 30) & 15, uw, uh;
+    if (((clamp & 3) != 2 && ((clamp >> 2) & 3) != 2) || !Gs_TextureUploadSize(tex0, &uw, &uh))
+        return tex0;
+    uint32_t mu = ((uint32_t)(clamp >> 14) & 0x3FF) + 1, mv = ((uint32_t)(clamp >> 34) & 0x3FF) + 1;
+    if (mu > uw) mu = uw;
+    if (mv > uh) mv = uh;
+    if ((clamp & 3) == 2)
+        while (lw < 10 && (1u << lw) < mu) lw++;
+    if (((clamp >> 2) & 3) == 2)
+        while (lh < 10 && (1u << lh) < mv) lh++;
+    return (tex0 & ~(0xFFull << 26)) | (uint64_t)lw << 26 | (uint64_t)lh << 30;
+}
+/* the texture slot of a draw's state, TEX0 grown to its region if it reaches past it, and the coordinates' scale */
+static void state_slot(DState *d, uint64_t tex0, uint64_t clamp, uint64_t texa) {
+    uint64_t grown = tex0_region_grown(tex0, clamp);
+    d->tsu = d->tsv = 1.0f;
+    if (grown != tex0) {
+        d->tsu = (float)(1u << ((tex0 >> 26) & 15)) / (float)(1u << ((grown >> 26) & 15));
+        d->tsv = (float)(1u << ((tex0 >> 30) & 15)) / (float)(1u << ((grown >> 30) & 15));
+    }
+    d->tex = texture_slot(grown, texa);
+}
+
 static void state_for(int ctx, DState *d) {
     g_gs_state_builds++;
     uint64_t prim = gGs.prim;
@@ -1037,7 +1069,7 @@ static void state_for(int ctx, DState *d) {
         }
         if (t < 0) {
             g_gs_where = GSW_TEX;
-            d->tex = texture_slot(tex0, gGs.texa);
+            state_slot(d, tex0, clamp, gGs.texa);
             g_gs_where = GSW_STATE;
         }
 #ifdef IW_PC_DEBUG
@@ -1155,6 +1187,10 @@ static void state_for_cached(int ctx, DState *d) {
         k.alpha &= 0xFF000000FFull;
         k.tex1 &= 0x60ull;
         k.clamp &= 0xFull;
+        {   /* (the region read only where it reaches past TEX0's size: the size it grows TEX0 to) */
+            uint64_t g = tex0_region_grown(k.tex0, gGs.clamp[ctx]);
+            if (g != k.tex0) k.clamp |= (g >> 26 & 0xFF) << 8;
+        }
         k.sc &= 0x07FF07FF07FF07FFull;
         k.fogcol = (k.prim >> 5) & 1 ? k.fogcol & 0xFFFFFFull : 0;   /* (read only with FGE; its upper bits junk too) */
     }
@@ -1205,7 +1241,7 @@ static void state_for_cached(int ctx, DState *d) {
                 if (chk < 0) chk = getenv("IW_SLOT_MEMO_CHECK") != NULL;
                 if (chk) {   /* (PC: looked up as well, and compared) */
                     static unsigned n_, bad;
-                    int t = texture_slot(k.tex0, k.texa);
+                    int t = texture_slot(tex0_region_grown(k.tex0, gGs.clamp[ctx]), k.texa);
                     n_++;
                     if (t != d->tex && bad++ < 10)
                         rt_log("slot memo check: %d remembered, %d looked up (tex0 %016llx)", d->tex, t, (unsigned long long)k.tex0);
@@ -1215,7 +1251,7 @@ static void state_for_cached(int ctx, DState *d) {
 #endif
             } else {
                 g_gs_where = GSW_TEX;
-                d->tex = texture_slot(k.tex0, k.texa);
+                state_slot(d, k.tex0, gGs.clamp[ctx], k.texa);
                 g_gs_where = GSW_STATE;
                 mru[e].slot = d->tex;
                 mru[e].useq = gGsUploadSeq;
@@ -1268,7 +1304,7 @@ static void state_for_cached(int ctx, DState *d) {
 #endif
         if (d->tex >= 0) {   /* (the texture slot looked up again, its pages may have changed) */
             g_gs_where = GSW_TEX;
-            d->tex = texture_slot(k.tex0, k.texa);
+            state_slot(d, k.tex0, gGs.clamp[ctx], k.texa);
             g_gs_where = GSW_STATE;
         }
     }
@@ -1370,7 +1406,7 @@ static int dsig_find(int ctx, DState *d) {
                 g_gs_slot_memo++;
             } else {
                 g_gs_where = GSW_TEX;
-                d->tex = texture_slot(gGs.tex0[ctx], gGs.texa);
+                state_slot(d, gGs.tex0[ctx], gGs.clamp[ctx], gGs.texa);
                 g_gs_where = GSW_STATE;
                 e->slot = d->tex;
                 e->useq = gGsUploadSeq;
@@ -3177,6 +3213,18 @@ static const char *k_vs_nat =
     "  v_box = vec4(-65536.0, -65536.0, 65536.0, 65536.0);\n"
     "#endif\n"
     "}\n";
+/* Every fragment program's start: the texture coordinates (v_tc, v_box, v_uv) at full precision where the GPU has it.
+   At mediump they may be 16-bit floats (older Adreno drivers: steps of 1/2048 between 0.5 and 1), too coarse for the
+   render targets drawn at the screen's resolution, some 2000 pixels tall: a row or two off in their lower half.
+   Colours stay at mediump. */
+#define FS_HEAD \
+    "#ifdef GL_FRAGMENT_PRECISION_HIGH\n" \
+    "#define TCP highp\n" \
+    "#else\n" \
+    "#define TCP mediump\n" \
+    "#endif\n" \
+    "precision mediump float;\n"
+
 /* (build 192: k_vs comes with VTEX / VFOG / VBOX defined, vs_for: a variant's vertex program writes only the varyings
    its fragment program reads, every one for the general program. The shader sweep in Vita3K with the Vita's
    compiler: 46 instructions a vertex for all, now 15 for the untextured draws, 27-28 for the 3D ones, 45 for the 2D
@@ -3190,11 +3238,11 @@ static const char *k_vs_nat =
    too. (On the Vita vitaGL turns this into Cg: avoid Cg's reserved words such as pass/texture/sampler/half/fixed,
    and the names s, t, st that its header #defines; tools/cg/cgcheck.py checks.) */
 static const char *k_fs =
-    "precision mediump float;\n"
-    "varying vec3 v_tc;\n"
+    FS_HEAD
+    "varying TCP vec3 v_tc;\n"
     "varying vec4 v_col;\n"
     "varying float v_fog;\n"
-    "varying vec4 v_box;\n"
+    "varying TCP vec4 v_box;\n"
     "uniform sampler2D u_tex;\n"
     "uniform float u_textured;\n"
     "uniform float u_tfx;\n"
@@ -3248,9 +3296,9 @@ static const char *k_fs =
    it a punch-through object, whether it discards or not). The varyings as in the general one (vitaGL pairs them by
    name). */
 static const char *k_fs_var =
-    "precision mediump float;\n"
+    FS_HEAD
     "#if TEX\n"
-    "varying vec3 v_tc;\n"
+    "varying TCP vec3 v_tc;\n"
     "#endif\n"
     "#if HALF && !ATE\n"
     "varying half4 v_col;\n"
@@ -3261,13 +3309,13 @@ static const char *k_fs_var =
     "varying float v_fog;\n"
     "#endif\n"
     "#if TEX && (BOX == 0 || BOX == 1)\n"
-    "varying vec4 v_box;\n"
+    "varying TCP vec4 v_box;\n"
     "#endif\n"
     "uniform sampler2D u_tex;\n"
     "uniform vec3 u_atv;\n"
     "uniform float u_fix;\n"
     "uniform vec4 u_fog;\n"
-    "uniform highp vec2 u_tsz;\n"
+    "uniform TCP vec2 u_tsz;\n"
     "#if HALF\n"
     "#define CV4 half4\n"
     "#define CV3 half3\n"
@@ -3281,10 +3329,10 @@ static const char *k_fs_var =
     "  CV4 col = CV4(v_col);\n"
     "#if TEX\n"
     "#if BOX == 1 && SHARP\n"
-    "  highp vec2 sp = v_tc.xy * u_tsz;\n"
-    "  highp vec2 sc = floor(sp + 0.5);\n"
-    "  highp vec2 sfw = max(abs(dFdx(sp)) + abs(dFdy(sp)), vec2(0.001, 0.001));\n"
-    "  highp vec2 sq = (sc + clamp((sp - sc) / sfw, -0.5, 0.5)) / u_tsz;\n"
+    "  TCP vec2 sp = v_tc.xy * u_tsz;\n"
+    "  TCP vec2 sc = floor(sp + 0.5);\n"
+    "  TCP vec2 sfw = max(abs(dFdx(sp)) + abs(dFdy(sp)), vec2(0.001, 0.001));\n"
+    "  TCP vec2 sq = (sc + clamp((sp - sc) / sfw, -0.5, 0.5)) / u_tsz;\n"
     "  CV4 tx = CV4(texture2D(u_tex, clamp(sq, v_box.xy, v_box.zw)));\n"
     "#elif BOX == 1\n"
     "  CV4 tx = CV4(texture2D(u_tex, clamp(v_tc.xy, v_box.xy, v_box.zw)));\n"
@@ -3345,13 +3393,13 @@ static const char *k_blit_vs =
     "varying vec2 v_uv;\n"
     "void main() { gl_Position = vec4(a_pos, 0.0, 1.0); v_uv = a_uv; }\n";
 static const char *k_blit_fs =
-    "precision mediump float;\n"
-    "varying vec2 v_uv;\n"
+    FS_HEAD
+    "varying TCP vec2 v_uv;\n"
     "uniform sampler2D u_tex;\n"
     "void main() { gl_FragColor = vec4(texture2D(u_tex, v_uv).rgb, 1.0); }\n";
 static const char *k_copy_fs =   /* (a target's picture copied as it is, its alpha too: GsGpu_ReadBack) */
-    "precision mediump float;\n"
-    "varying vec2 v_uv;\n"
+    FS_HEAD
+    "varying TCP vec2 v_uv;\n"
     "uniform sampler2D u_tex;\n"
     "void main() { gl_FragColor = texture2D(u_tex, v_uv); }\n";
 /* the picture onto the screen with a colour grade (u_grade: saturation, contrast, brightness, gamma): the game's
@@ -3359,8 +3407,8 @@ static const char *k_copy_fs =   /* (a target's picture copied as it is, its alp
 /* the colour grade on the way to the screen: saturation, then a straight line (contrast, brightness and the black
    point folded into one multiply-add), then gamma only if it is not 1 */
 static const char *k_grade_fs =
-    "precision mediump float;\n"
-    "varying vec2 v_uv;\n"
+    FS_HEAD
+    "varying TCP vec2 v_uv;\n"
     "uniform sampler2D u_tex;\n"
     "uniform vec4 u_grade;\n"
     "void main() {\n"
@@ -3373,8 +3421,8 @@ static const char *k_grade_fs =
    straight line folded into three rows, u_r0..u_r2 (grade_rows); 8 instructions a pixel by the Vita's compiler
    against 11 for the mix-and-multiply form it replaces (build 193), on every pixel of every picture) */
 static const char *k_grade_lin_fs =
-    "precision mediump float;\n"
-    "varying vec2 v_uv;\n"
+    FS_HEAD
+    "varying TCP vec2 v_uv;\n"
     "uniform sampler2D u_tex;\n"
     "uniform vec4 u_r0;\n"
     "uniform vec4 u_r1;\n"
@@ -3388,8 +3436,8 @@ static const char *k_grade_lin_fs =
    in the screen's pass, with the colour grade (u_dv: a GS row in the texture's coordinates), and the same average into
    the displayed buffer when something needs that buffer after all (u_a: the alpha the flip's blended draws leave) */
 static const char *k_defl_grade_fs =
-    "precision mediump float;\n"
-    "varying vec2 v_uv;\n"
+    FS_HEAD
+    "varying TCP vec2 v_uv;\n"
     "uniform sampler2D u_tex;\n"
     "uniform vec4 u_r0;\n"
     "uniform vec4 u_r1;\n"
@@ -3400,8 +3448,8 @@ static const char *k_defl_grade_fs =
     "  gl_FragColor = vec4(clamp(vec3(dot(t, u_r0), dot(t, u_r1), dot(t, u_r2)), 0.0, 1.0), 1.0);\n"
     "}\n";
 static const char *k_defl_fs =
-    "precision mediump float;\n"
-    "varying vec2 v_uv;\n"
+    FS_HEAD
+    "varying TCP vec2 v_uv;\n"
     "uniform sampler2D u_tex;\n"
     "uniform float u_dv;\n"
     "uniform float u_a;\n"
@@ -5752,6 +5800,8 @@ static void draw_list(List *L) {
                 if (d->tex >= 0) {
                     tex = (GLuint)s_slot_tex[d->tex];
                     param = &s_slot_param[d->tex];
+                    su = d->tsu;   /* (1, or a texture grown to its region: tex0_region_grown) */
+                    sv = d->tsv;
                     want = 1u << 31 | (d->linear | sharp) | (uint32_t)d->wrap_s << 1 | (uint32_t)d->wrap_t << 3;
                     if (o->hv && hv_mip_sampled(d))
                         want |= 1u << 6;   /* (mip_3d: read from its mipmaps; IW_AB=mip: by turns not) */

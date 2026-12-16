@@ -1031,6 +1031,7 @@ static int sStaging;
 static void stage_release(void);
 extern void GsGpu_ReadBack(uint32_t sbp, uint32_t sbw, uint32_t spsm, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
 extern int rt_log_once(const char *key, const char *fmt, ...);
+static uint64_t sXferBlt;   /* the upload under way's BITBLTBUF, as it was at its TRXDIR */
 static void transfer_begin(void) {
     if ((gs.trxdir & 3) == 1) {
         sRead.active = 1;
@@ -1069,12 +1070,20 @@ static void transfer_begin(void) {
                 (unsigned)((gs.trxreg >> 32) & 0xFFF));
     }
     if (sStaging && sStageLen) {
-        /* the last upload did not finish: what came of it, as it is */
+        /* the last upload did not finish: what came of it, as it is, where that upload was going. BITBLTBUF is the
+           next one's by now (written before this TRXDIR): the earlier one's, kept at its own TRXDIR. (Budokai 4's
+           capsule names: each name's 16-colour palette is an 8 x 2 upload sent with 12 colours only; its colours
+           went to the name's 4-bit picture instead of the palette ring, so the name was drawn with whatever palette
+           was left in that block: black boxes, wrong colours, missing words, different every time.) */
+        uint64_t next = gs.bitbltbuf;
+        gs.bitbltbuf = sXferBlt;
         pend_need_rect((gs.bitbltbuf >> 32) & 0x3FFF, (gs.bitbltbuf >> 48) & 0x3F, (gs.bitbltbuf >> 56) & 0x3F, gs.ty, gs.th);
         transfer_write(sStage, sStageLen);
         upload_record((gs.bitbltbuf >> 32) & 0x3FFF, (gs.bitbltbuf >> 48) & 0x3F, (gs.bitbltbuf >> 56) & 0x3F, gs.tx, gs.ty,
                       gs.tw, gs.th, 0, NULL);
+        gs.bitbltbuf = next;
     }
+    sXferBlt = gs.bitbltbuf;
     sStaging = 0;
     gs.transfer = (gs.trxdir & 3) == 0; /* only host -> GS */
     gs.tx = (gs.trxpos >> 32) & 0x7FF;
