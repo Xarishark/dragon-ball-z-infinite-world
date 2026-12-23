@@ -1,3 +1,4 @@
+| [converter/launcher.py](../converter/launcher.py) | Without the window, for a launcher: `--prepare` builds the game in one folder, `--play` starts it |
 [← Back](../README.md)
 
 # Converter notes
