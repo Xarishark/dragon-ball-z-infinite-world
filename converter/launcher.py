@@ -155,11 +155,7 @@ def prepare(discs, data):
         if line != said[0]:
             said[0] = line
             print(line, flush=True)
-    if not discs:      # (after an update, when the disc is not at hand)
-        games = [g for g in core.GAMES if _built(data, g)]
-        if games and all(_built(data, g)['kit'] == _kit() for g in games):
-            tell('Already built', 1.0)
-            return 0
+    if not discs:
         print('The game has to be built from its disc image (.iso).', flush=True)
         return 1
     for i, iso in enumerate(discs):
