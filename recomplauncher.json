@@ -28,7 +28,8 @@
       "console": "ps2",
       "inputs": ["infinite-world"],
       "args": ["--game={input:infinite-world}"],
-      "saves": ["{data}/infinite-world/mc0", "{data}/infinite-world/settings.txt"]
+      "saves": ["{data}/infinite-world/mc0", "{data}/infinite-world/settings.txt"],
+      "opens": "game"
     },
     {
       "id": "budokai4",
@@ -36,7 +37,8 @@
       "console": "ps2",
       "inputs": ["budokai4"],
       "args": ["--game={input:budokai4}"],
-      "saves": ["{data}/budokai4/mc0", "{data}/budokai4/settings.txt"]
+      "saves": ["{data}/budokai4/mc0", "{data}/budokai4/settings.txt"],
+      "opens": "game"
     }
   ],
   "prepare": {
